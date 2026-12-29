@@ -6,6 +6,7 @@ import { createWorldData } from './world2d.js';
 import { Game } from './game.js';
 import { UI } from './ui.js';
 import { Cutscene2D } from './cutscene.js';
+import * as items from './items.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -113,7 +114,7 @@ async function boot() {
   window.addEventListener('pointerdown', () => game.sfx.init(), { once: true });
 
   // debug hook (used by automated checks)
-  window.__ashborn = { ui, game, renderer, cut: () => cut, getScreen: () => ui.screen };
+  window.__ashborn = { ui, game, renderer, items, cut: () => cut, getScreen: () => ui.screen };
 
   // service worker for offline PWA
   if ('serviceWorker' in navigator && import.meta.env.PROD) {

@@ -409,6 +409,7 @@ export class UI {
   // ---------- modals ----------
   openModal(html, cls) {
     this.modal = html;
+    this.modalKind = cls || 'generic';
     const root = $('modal-root'), m = $('modal');
     m.className = 'modal ' + (cls || '');
     m.innerHTML = html;
@@ -417,6 +418,7 @@ export class UI {
 
   closeModal() {
     this.modal = null;
+    this.modalKind = null;
     this.lootContainer = null;
     $('modal-root').classList.add('hidden');
     $('modal').innerHTML = '';
@@ -473,12 +475,12 @@ export class UI {
   }
 
   refreshInventory() {
-    if (this.modal === 'inv') this.renderInventory();
+    if (this.modalKind === 'inv') this.renderInventory();
   }
 
   renderInventory() {
     const st = this.game.state;
-    this.modal = 'inv';
+    this.modalKind = 'inv';
     const wRows = st.weapons.map((w, i) => {
       const def = getDef(w.key), rar = RARITY[w.rarity] || RARITY.common;
       const eq = i === st.cur;
@@ -530,7 +532,7 @@ export class UI {
 
   renderMining() {
     const g = this.game, st = g.state;
-    this.modal = 'mine';
+    this.modalKind = 'mine';
     const r = st.rig;
     const parts = RIG_PARTS.filter((k) => k !== 'gpu');
     const partRows = parts.map((k) => {
@@ -552,7 +554,7 @@ export class UI {
     let html;
     if (r.built) {
       const gdef = ITEMS[r.gpu];
-      const rate = Math.round(r.rigRate() * 3600);
+      const rate = Math.round(g.rigRate() * 3600);
       html = `
       <div class="modal-head"><div><p class="eyebrow">دستگاه ماین</p><h3>${gdef ? gdef.name : 'فعال'}</h3></div><button class="ic-btn" data-close>${ICON.close}</button></div>
       <div class="mine-stats">
@@ -587,7 +589,7 @@ export class UI {
 
   // shop (stub for future IAP)
   openShop() {
-    this.modal = 'shop';
+    this.modalKind = 'shop';
     const rows = SHOP_PACKS.map((pk) => `<div class="shop-row">
       <span class="lr-badge">${pk.badge}</span>
       <span class="lr-main"><b>${pk.name}</b><small>${pk.desc}</small></span>
@@ -605,7 +607,7 @@ export class UI {
 
   // pause menu
   openPause() {
-    this.modal = 'pause';
+    this.modalKind = 'pause';
     const html = `
       <div class="modal-head"><div><p class="eyebrow">توقف</p><h3>بازی متوقف شد</h3></div><button class="ic-btn" data-close>${ICON.close}</button></div>
       <div class="pause-btns">
@@ -624,7 +626,7 @@ export class UI {
   }
 
   showDeath() {
-    this.modal = 'death';
+    this.modalKind = 'death';
     const html = `
       <div class="death-inner">
         <p class="eyebrow">پایان راه</p>

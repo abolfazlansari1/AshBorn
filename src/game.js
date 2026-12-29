@@ -589,7 +589,7 @@ export class Game {
       // keep pending coherent: pending accumulates from last settlement
       const now = Date.now();
       if (!r.last) r.last = now;
-      const el = Math.min(5, (now - r.last) / 1000);
+      const el = Math.max(0, Math.min(OFFLINE_CAP_S, (now - r.last) / 1000));
       r.pending = (r.pending || 0) + this.rigRate() * el;
       r.last = now;
     }

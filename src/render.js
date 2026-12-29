@@ -666,7 +666,30 @@ export class Renderer {
     if (flash) g.filter = 'brightness(2.6) saturate(0.5)';
     g.globalAlpha = ch.alpha != null ? ch.alpha : 1;
     const squash = 1 + (moving ? Math.sin(walk * 2) * 0.018 : 0);
-    g.drawImage(img, -Wd / 2, -H, Wd, H * squash);
+    const HH = H * squash;
+    if (moving) {
+      // Two-part sprite animation: the upper body stays upright while the legs
+      // (everything below the hip line) shear left/right with the walk phase.
+      // This turns the single painted sprite into a stepping walk cycle.
+      const hip = Math.round(HH * 0.56);
+      const step = Math.sin(walk);
+      const hipSway = Math.round(step * 0.045 * Wd);
+      // upper body (head, shoulders, backpack) with a small counter sway
+      g.save();
+      g.beginPath(); g.rect(-Wd, -HH - 2, Wd * 2, hip + 2); g.clip();
+      g.drawImage(img, -Wd / 2 + hipSway * 0.35, -HH, Wd, HH);
+      g.restore();
+      // lower body (legs) sheared around the hip line
+      g.save();
+      g.beginPath(); g.rect(-Wd, -HH + hip - 1, Wd * 2, HH - hip + 4); g.clip();
+      g.translate(0, -HH + hip);
+      g.transform(1, 0, -step * 0.11, 1, 0, 0);
+      g.translate(0, HH - hip);
+      g.drawImage(img, -Wd / 2 + hipSway * 0.35, -HH, Wd, HH);
+      g.restore();
+    } else {
+      g.drawImage(img, -Wd / 2, -HH, Wd, HH);
+    }
     g.restore();
 
     // movement dust puffs are emitted by the game
