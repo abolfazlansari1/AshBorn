@@ -104,14 +104,24 @@ export class Renderer {
     this.resize();
   }
 
+  // Mirror a texture into a 2x2 grid so that tiling it produces no visible
+  // seams at the edges (works for any source, painted or procedural).
+  makeSeamless(src) {
+    const w = src.width, h = src.height;
+    const c = makeCanvas(w * 2, h * 2), g = c.getContext('2d');
+    g.drawImage(src, 0, 0);
+    g.save(); g.scale(-1, 1); g.drawImage(src, -w, 0); g.restore();
+    g.save(); g.scale(1, -1); g.drawImage(src, 0, -h); g.restore();
+    g.save(); g.scale(-1, -1); g.drawImage(src, -w, -h); g.restore();
+    return c;
+  }
   buildTextures() {
     const mk = (tex) => {
       const c = makeCanvas(256, 256), g = c.getContext('2d');
-      g.drawImage(tex, 0, 0); g.drawImage(tex, 256, 0); g.drawImage(tex, -256, 0);
-      g.drawImage(tex, 0, 256); g.drawImage(tex, 0, -256); g.drawImage(tex, 256, 256); g.drawImage(tex, -256, -256); g.drawImage(tex, 256, -256); g.drawImage(tex, -256, 256);
-      return this.ctx.createPattern(c, 'repeat');
+      g.drawImage(tex, 0, 0);
+      return this.ctx.createPattern(this.makeSeamless(c), 'repeat');
     };
-    this.patDirt = this.ctx.createPattern(this.imgs.ground_dirt, 'repeat');
+    this.patDirt = this.ctx.createPattern(this.makeSeamless(this.imgs.ground_dirt), 'repeat');
     this.patAsphalt = mk(texAsphalt());
     this.patWood = mk(texWood());
     this.patPlaster = mk(texPlaster());
@@ -159,7 +169,10 @@ export class Renderer {
     g.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     g.clearRect(0, 0, W, H);
     g.fillStyle = '#0b0d0c'; g.fillRect(0, 0, W, H);
-    const ox = W / 2 - this.cam.x * s, oy = H / 2 - this.cam.z * s;
+    const shake = game.shake || 0;
+    const sx = shake > 0 ? (Math.sin(this.t * 47) * shake * 0.6 + Math.sin(this.t * 31) * shake * 0.4) * s : 0;
+    const sy = shake > 0 ? (Math.cos(this.t * 53) * shake * 0.6 + Math.cos(this.t * 29) * shake * 0.4) * s : 0;
+    const ox = W / 2 - this.cam.x * s + sx, oy = H / 2 - this.cam.z * s + sy;
 
     this.drawGround(g, ox, oy, s);
     this.drawFloors(g);
@@ -655,8 +668,8 @@ export class Renderer {
 
     const moving = !!ch.moving;
     const walk = ch.walk || 0;
-    const bob = moving ? Math.abs(Math.sin(walk)) * 0.075 * s : Math.sin((ch.idle || 0) * 1.7) * 0.012 * s;
-    const tilt = moving ? Math.sin(walk) * 0.048 : 0;
+    const bob = moving ? Math.abs(Math.sin(walk)) * 0.095 * s : Math.sin((ch.idle || 0) * 1.7) * 0.012 * s;
+    const tilt = moving ? Math.sin(walk) * 0.06 : 0;
     const flash = ch.hitFlash > 0;
 
     g.save();
@@ -665,27 +678,27 @@ export class Renderer {
     if (ch.flip) g.scale(-1, 1);
     if (flash) g.filter = 'brightness(2.6) saturate(0.5)';
     g.globalAlpha = ch.alpha != null ? ch.alpha : 1;
-    const squash = 1 + (moving ? Math.sin(walk * 2) * 0.018 : 0);
+    const squash = 1 + (moving ? Math.sin(walk * 2) * 0.022 : 0);
     const HH = H * squash;
     if (moving) {
-      // Two-part sprite animation: the upper body stays upright while the legs
-      // (everything below the hip line) shear left/right with the walk phase.
-      // This turns the single painted sprite into a stepping walk cycle.
-      const hip = Math.round(HH * 0.56);
+      // Animate the single painted sprite by splitting it at the hip line:
+      // the upper body stays put while the legs (lower half) shift and shear
+      // with the walk phase. The clip rectangles overlap by 1px so no seam
+      // shows between the two halves.
+      const hip = Math.round(HH * 0.55);
       const step = Math.sin(walk);
-      const hipSway = Math.round(step * 0.045 * Wd);
-      // upper body (head, shoulders, backpack) with a small counter sway
+      // upper body
       g.save();
-      g.beginPath(); g.rect(-Wd, -HH - 2, Wd * 2, hip + 2); g.clip();
-      g.drawImage(img, -Wd / 2 + hipSway * 0.35, -HH, Wd, HH);
+      g.beginPath(); g.rect(-Wd - 2, -HH - 2, Wd * 2 + 4, hip + 3); g.clip();
+      g.drawImage(img, -Wd / 2, -HH, Wd, HH);
       g.restore();
-      // lower body (legs) sheared around the hip line
+      // lower body: horizontal shift + shear around the hip pivot
       g.save();
-      g.beginPath(); g.rect(-Wd, -HH + hip - 1, Wd * 2, HH - hip + 4); g.clip();
+      g.beginPath(); g.rect(-Wd - 2, -HH + hip - 3, Wd * 2 + 4, HH - hip + 6); g.clip();
       g.translate(0, -HH + hip);
-      g.transform(1, 0, -step * 0.11, 1, 0, 0);
+      g.transform(1, 0, -step * 0.09, 1, step * 0.06 * Wd, 0);
       g.translate(0, HH - hip);
-      g.drawImage(img, -Wd / 2 + hipSway * 0.35, -HH, Wd, HH);
+      g.drawImage(img, -Wd / 2, -HH, Wd, HH);
       g.restore();
     } else {
       g.drawImage(img, -Wd / 2, -HH, Wd, HH);

@@ -68,6 +68,7 @@ export class Game {
     this.keys = {};
     this.input = { move: { x: 0, z: 0 }, fire: false, pointer: { active: false, x: 0, y: 0 } };
     this.flash = 0;
+    this.shake = 0;
     this.nearContainer = null;
     this.nearTable = false;
     this.reloading = 0;
@@ -349,6 +350,7 @@ export class Game {
     this.parts.push({ kind: 'flash', x: mx + aim.x * 0.15, z: mz + aim.z * 0.15, life: 0.05, max: 0.05, size: 0.3, over: true, rot: baseAngle });
     // tiny recoil
     p.recoil = 0.12;
+    this.shake = Math.min(0.3, this.shake + 0.14);
 
     let hitAny = false;
     for (let i = 0; i < (def.pellets || 1); i++) {
@@ -367,8 +369,7 @@ export class Game {
         if (perp < radius && t < bestT) { bestT = t; best = e; }
       }
       const endX = p.x + dx * (best ? bestT : def.range), endZ = p.z + dz * (best ? bestT : def.range) - 1.0;
-      this.parts.push({ kind: 'tracer', x: mx, z: mz, x0: mz, z0: mz, x1: endX, z1: endZ, life: 0.07, max: 0.07, over: true });
-      this.parts[this.parts.length - 1].z0 = mz;
+      this.parts.push({ kind: 'tracer', x: mx, z: mz, x0: mx, z0: mz, x1: endX, z1: endZ, life: 0.07, max: 0.07, over: true });
       if (best) {
         hitAny = true;
         const dmg = def.dmg * rarityMult(w.rarity) * (0.9 + Math.random() * 0.2);
@@ -501,6 +502,8 @@ export class Game {
     if (p.hitFlash > 0) p.hitFlash -= dt;
     if (this.flash > 0) this.flash -= dt;
     if (p.recoil > 0) { p.x -= p.aim.x * p.recoil * dt * 4; p.z -= p.aim.z * p.recoil * dt * 4; p.recoil -= dt; }
+    if (this.shake > 0) this.shake = Math.max(0, this.shake - dt * 2.8);
+    if (this.shake > 0) this.shake = Math.max(0, this.shake - dt * 2.6);
     // always update aim
     this.aimDir();
     st.pos.x = p.x; st.pos.z = p.z;
