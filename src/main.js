@@ -1,177 +1,132 @@
-// Ash Born — bootstrap, renderer, state machine (loading -> menu -> cutscene -> game)
+// Ash Born — bootstrap and screen flow
 import './style.css';
-import * as THREE from 'three';
-import { UI } from './ui.js';
-import { IntroCutscene } from './cutscene.js';
+import { SPRITES } from './assets/index.js';
+import { loadImages, Renderer } from './render.js';
+import { createWorldData } from './world2d.js';
 import { Game } from './game.js';
-import { makeWeapon } from './items.js';
+import { UI } from './ui.js';
+import { Cutscene2D } from './cutscene.js';
 
-const ui = new UI();
-const isMobile = /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
+const $ = (id) => document.getElementById(id);
 
-const renderer = new THREE.WebGLRenderer({ antialias: !isMobile, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isMobile ? 1.6 : 2));
-renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFShadowMap;
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.18;
-renderer.domElement.id = 'game';
-ui.el.stage.appendChild(renderer.domElement);
+async function boot() {
+  const urls = { ...SPRITES, loadingBg: './loading.svg' };
+  const ui = new UI(urls);
+  ui.show('loading');
+  ui.setLoading(0.1, 'بارگذاری تصاویر بازی…');
+  const imgs = await loadImages(SPRITES);
+  ui.setLoading(0.55, 'آماده‌سازی سرزمین سوخته…');
+  await new Promise((r) => setTimeout(r, 30));
 
-let mode = 'loading'; // loading | menu | create | cutscene | playing
-let game = null;
-let cutscene = null;
-let lastT = performance.now();
-
-const PALETTES = {
-  male: { jacket: '#31424a', skin: '#b38058' },
-  female: { jacket: '#5c3a33', skin: '#d2a07a' },
-};
-
-function resize() {
-  const w = window.innerWidth, h = window.innerHeight;
-  renderer.setSize(w, h, false);
-  if (game) game.resize(w, h);
-  if (cutscene) cutscene.setAspect(w / h);
-}
-window.addEventListener('resize', resize);
-window.addEventListener('orientationchange', () => setTimeout(resize, 150));
-
-function startCutscene(profile) {
-  mode = 'cutscene';
-  ui.showScreen('none');
-  ui.showHud(false);
-  cutscene = new IntroCutscene(renderer, profile, ui);
-  cutscene.setAspect(window.innerWidth / window.innerHeight);
-  cutscene.start();
-  ui.showCutscene(true);
-  ui.onSkip = () => cutscene.skip();
-}
-
-function finishCutscene() {
-  if (cutscene) {
-    ui.onSkip = null;
-    cutscene = null;
-  }
-  ui.showCutscene(false);
-  ui.setFade(0);
-  const profile = startCutscene.profile;
-  const save = {
-    version: 1,
-    profile,
-    inv: [makeWeapon('pistol', 'common')],
-    coins: 0,
-    hp: 100,
-    rig: { built: false, gpuKey: null, gpuRarity: null, lastCollect: 0 },
-    searched: [],
-    pos: null,
-    kills: 0,
-    time: 0,
-    starterGiven: true,
-  };
-  startGame(save, profile, true);
-}
-
-function startGame(save, profile, fresh = false) {
-  mode = 'playing';
-  ui.showScreen('none');
-  ui.setFade(0);
-  // reset transient UI state
-  ui.deathOpen = false;
-  ui.el.death.classList.add('hidden');
-  if (ui.modalOpen) ui.closeModal();
-  game = new Game(renderer, ui, save, profile);
+  const world = createWorldData();
+  const canvas = $('game-canvas');
+  const renderer = new Renderer(canvas, imgs, world);
+  const game = new Game(ui, renderer);
   ui.game = game;
-  ui.onExitToMenu = exitToMenu;
-  ui.onModalClose = () => { if (game) game.save(); };
-  if (game.equippedUid) game.equip(game.equippedUid);
-  else if (game.bestWeapon()) game.equip(game.bestWeapon().uid);
-  resize();
-  ui.showHud(true);
-  if (fresh) game.save();
-  else ui.toast(`خوش برگشتی، ${profile.name}!`);
-}
+  ui.bindStageCanvas(canvas);
+  // modals live at app level so the shop can also open from the main menu
+  $('app').appendChild($('modal-root'));
 
-function exitToMenu() {
-  if (game) {
-    game.save();
-    game.dispose();
-    game = null;
-  }
-  ui.game = null;
-  ui.showHud(false);
-  mode = 'menu';
-  ui.setContinueVisible(!!ui.loadSave());
-  ui.showScreen('menu');
-}
+  ui.setLoading(0.9, 'روشن کردن چراغ‌ها…');
+  await new Promise((r) => setTimeout(r, 250));
+  ui.setLoading(1, 'آماده است');
+  await new Promise((r) => setTimeout(r, 200));
 
-ui.onStartNew = ({ gender, name }) => {
-  startCutscene.profile = { name, gender, ...PALETTES[gender] };
-  startCutscene(startCutscene.profile);
-};
-ui.el.btnContinue.addEventListener('click', () => {
-  const save = ui.loadSave();
-  if (!save || !save.profile) { ui.toast('ذخیره‌ای پیدا نشد.'); return; }
-  save.rig = save.rig || { built: false };
-  startGame(save, save.profile);
-});
+  // ---------- menu ----------
+  const refreshContinue = () => {
+    const b = $('btn-continue');
+    if (b) b.style.display = game.hasSave() ? '' : 'none';
+  };
+  const showMenu = () => { refreshContinue(); ui.show('menu'); };
 
-function frame(now) {
-  requestAnimationFrame(frame);
-  const dt = Math.min(0.05, Math.max(0.001, (now - lastT) / 1000));
-  lastT = now;
-  if (mode === 'cutscene' && cutscene) {
-    cutscene.update(dt);
-    if (cutscene.done) {
-      finishCutscene();
-      return;
-    }
-    const a = cutscene.getActive();
-    renderer.render(a.scene, a.camera);
-  } else if (mode === 'playing' && game) {
-    if (!ui.blockingInput && !game.dead) game.update(dt);
-    else game.world.updateRoofs(game.pos);
-    renderer.render(game.scene, game.camera);
-  }
-}
-requestAnimationFrame(frame);
+  let gender = 'm';
+  const setupCreate = () => {
+    gender = 'm';
+    document.querySelectorAll('.gender-card').forEach((c) => c.classList.toggle('selected', c.dataset.gender === 'm'));
+    $('name-input').value = '';
+    ui.show('create');
+  };
 
-// loading sequence
-(function boot() {
-  let p = 0;
-  const steps = ['بارگذاری بافت‌ها…', 'ساختن نقشه…', 'آماده‌سازی بازمانده…', 'آماده است.'];
-  const t = setInterval(() => {
-    p += 0.08 + Math.random() * 0.07;
-    if (p >= 1) {
-      p = 1;
-      clearInterval(t);
-      setTimeout(() => {
-        if (mode !== 'loading') return;
-        mode = 'menu';
-        ui.setContinueVisible(!!ui.loadSave());
-        ui.showScreen('menu');
-      }, 320);
-    }
-    ui.setLoading(p, steps[Math.min(steps.length - 1, Math.floor(p * steps.length))]);
-  }, 130);
-})();
-
-// save on leave
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden && game) game.save();
-});
-
-// small debug/inspection hook (also used by automated checks)
-window.__ashborn = {
-  get mode() { return mode; },
-  get game() { return game; },
-  get ui() { return ui; },
-  get cutscene() { return cutscene; },
-};
-
-// PWA service worker (production only)
-if (import.meta.env.PROD && 'serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  $('btn-new').addEventListener('click', setupCreate);
+  $('btn-continue').addEventListener('click', () => {
+    if (game.continueGame()) { ui.closeModal(); startPlaying(true); }
+    else ui.toast('ذخیره‌ای پیدا نشد');
   });
+  $('btn-shop-menu').addEventListener('click', () => ui.openShop());
+  $('btn-back').addEventListener('click', showMenu);
+  document.querySelectorAll('.gender-card').forEach((card) => {
+    card.addEventListener('click', () => {
+      gender = card.dataset.gender;
+      document.querySelectorAll('.gender-card').forEach((c) => c.classList.toggle('selected', c === card));
+    });
+  });
+  $('btn-start').addEventListener('click', () => {
+    const name = ($('name-input').value || '').trim() || 'بازمانده';
+    game.newGame(name, gender);
+    startCutscene(gender);
+  });
+  $('btn-menu').addEventListener('click', () => ui.openPause());
+  ui.onExitToMenu = () => { showMenu(); };
+
+  // ---------- cutscene ----------
+  let cut = null;
+  function startCutscene(g) {
+    ui.show('cutscene');
+    cut = new Cutscene2D($('cut-canvas'), imgs, g, {
+      onSub: (txt) => { const el = $('cut-sub'); el.textContent = txt; el.style.opacity = txt ? '1' : '0'; },
+      onTitle: (txt) => { $('cut-title').textContent = txt || ''; },
+      onDone: () => {
+        game.state.pos = { x: 0, z: 3.6 };
+        game.player.x = 0; game.player.z = 3.6;
+        game.player.facing.x = 0; game.player.facing.z = 1;
+        startPlaying(false);
+      },
+    });
+    cut.start();
+  }
+  $('cut-skip').addEventListener('click', () => { cut?.finish(); });
+
+  function startPlaying(snap) {
+    ui.closeModal();
+    ui.show('playing');
+    ui.hudBound = false;
+    ui.cache = {};
+    game.startPlaying(snap);
+    renderer.updateCamera(game.player.x, game.player.z, 1, true);
+    ui.updateHUD(game);
+  }
+
+  // ---------- main loop (timer driven so it also runs when animation frames are throttled) ----------
+  let last = performance.now();
+  function frame() {
+    const now = performance.now();
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    if (ui.screen !== 'playing') return;
+    if (!ui.modal) game.update(dt);
+    renderer.draw(game, ui.modal ? 0 : dt);
+  }
+  setInterval(frame, 16);
+
+  window.addEventListener('resize', () => { renderer.resize(); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden && ui.screen === 'playing') game.save(); });
+  window.addEventListener('pointerdown', () => game.sfx.init(), { once: true });
+
+  // debug hook (used by automated checks)
+  window.__ashborn = { ui, game, renderer, cut: () => cut, getScreen: () => ui.screen };
+
+  // service worker for offline PWA
+  if ('serviceWorker' in navigator && import.meta.env.PROD) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    });
+  }
+
+  showMenu();
 }
+
+boot().catch((err) => {
+  console.error(err);
+  const el = document.getElementById('load-text');
+  if (el) el.textContent = 'خطا در بارگذاری: ' + err.message;
+});

@@ -1,867 +1,653 @@
-// Ash Born — gameplay engine: movement, camera, looting, weapons, enemies, mining, saving
-import * as THREE from 'three';
-import * as M from './models.js';
-import * as T from './textures.js';
-import { createWorld, WORLD_RADIUS } from './world.js';
+// Ash Born — gameplay engine (2D sprite version): movement, camera, looting, weapons, enemies, mining, saving
 import {
   rollLoot, WEAPONS, ITEMS, RIG_PARTS, getDef, isWeaponKey, weaponIdOf,
-  rarityMult, RARITY, GPU_BY_RARITY,
+  rarityMult, RARITY, makeWeapon, GPU_BY_RARITY,
 } from './items.js';
+import { createWorldData, collideCircle, inSafeZone, CONTAINER_INFO, HOME, YARD } from './world2d.js';
 
 export const MAX_HP = 100;
-export const INV_CAP = 60;
-const MINING_RATE = 0.1; // coins per second per hash unit
-const MINING_CAP = 8 * 3600; // seconds of offline income
-const PLAYER_RADIUS = 0.38;
+const STORE_KEY = 'ashborn_save_v1';
+const MINING_RATE = 0.1; // coins per second per GPU hash unit
+const OFFLINE_CAP_S = 8 * 3600;
+const PLAYER_SPEED = 4.7;
+const PLAYER_R = 0.34;
 
-function mulberry32(a) {
-  return function () {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+// ---------------- tiny synthesized sound effects ----------------
+class Sfx {
+  constructor() { this.ctx = null; this.enabled = true; }
+  init() {
+    if (this.ctx || !this.enabled) return;
+    try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { this.ctx = null; }
+  }
+  noise(dur, freq, q, gain) {
+    const c = this.ctx; if (!c) return;
+    const n = Math.floor(c.sampleRate * dur);
+    const buf = c.createBuffer(1, n, c.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, 2);
+    const src = c.createBufferSource(); src.buffer = buf;
+    const f = c.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = freq; f.Q.value = q;
+    const g = c.createGain(); g.gain.value = gain;
+    src.connect(f); f.connect(g); g.connect(c.destination);
+    src.start();
+  }
+  tone(f0, f1, dur, gain, type = 'sine') {
+    const c = this.ctx; if (!c) return;
+    const o = c.createOscillator(); o.type = type;
+    o.frequency.setValueAtTime(f0, c.currentTime);
+    o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), c.currentTime + dur);
+    const g = c.createGain(); g.gain.setValueAtTime(gain, c.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, c.currentTime + dur);
+    o.connect(g); g.connect(c.destination); o.start(); o.stop(c.currentTime + dur);
+  }
+  shot(kind) {
+    this.init();
+    if (kind === 'shotgun') { this.noise(0.32, 1400, 0.8, 0.55); this.tone(120, 40, 0.22, 0.4, 'square'); }
+    else if (kind === 'heavy') { this.noise(0.3, 2200, 1, 0.5); this.tone(180, 50, 0.2, 0.4, 'sawtooth'); }
+    else if (kind === 'smg') this.noise(0.1, 2600, 1.2, 0.3);
+    else this.noise(0.16, 2000, 1, 0.42);
+  }
+  hit() { this.init(); this.noise(0.12, 500, 1, 0.4); this.tone(160, 70, 0.12, 0.2, 'triangle'); }
+  hurt() { this.init(); this.tone(220, 90, 0.25, 0.3, 'sawtooth'); }
+  pickup() { this.init(); this.tone(520, 780, 0.12, 0.16, 'triangle'); }
+  coin() { this.init(); this.tone(880, 1320, 0.16, 0.16); }
+  empty() { this.init(); this.tone(300, 220, 0.06, 0.12, 'square'); }
+  reload() { this.init(); this.noise(0.08, 900, 2, 0.25); setTimeout(() => this.noise(0.08, 1400, 2, 0.25), 140); }
+  build() { this.init(); this.tone(220, 440, 0.2, 0.2, 'triangle'); setTimeout(() => this.tone(330, 660, 0.25, 0.2, 'triangle'), 120); }
 }
-const lerpAngle = (a, b, k) => {
-  let d = ((b - a + Math.PI) % (Math.PI * 2)) - Math.PI;
-  if (d < -Math.PI) d += Math.PI * 2;
-  return a + d * k;
-};
-
-const NPC_LINES = [
-  'جعبه‌ها، ماشین‌های شکسته و جسدها را بگرد. هر چیزی که پیدا کردی با خودت بیاور خانه.',
-  'محمولهٔ نظامی شمال نقشه بهترین غنیمت را دارد؛ ولی راهزنان هم آن‌جا هستند.',
-  'ماینر که ساخته شد، هر چند ساعت یک‌بار سکه‌هایش را از میز کار جمع کن.',
-  'اسلحهٔ بهتر از دست راهزنان و داخل جسدها پیدا می‌شود. حواست به فرسوده شدن اسلحه باشد.',
-  'در خانه امنی؛ راهزنان تا حیاط نمی‌آیند. اگر زخمی شدی روی تخت استراحت کن یا از کوله‌پشتی استفاده کن.',
-  'کارت گرافیک‌ها را نگه دار. کارت‌های کمیاب‌تر، سکهٔ بیشتری تولید می‌کنند.',
-];
 
 export class Game {
-  constructor(renderer, ui, save, profile) {
-    this.renderer = renderer;
+  constructor(ui, renderer) {
     this.ui = ui;
-    this.state = save;
-    this.profile = profile;
-    this.time = save.time || 0;
-    this.dead = false;
-    this.aimTimer = 0;
-    this.lastShot = 0;
-    this.mag = 0;
+    this.renderer = renderer;
+    this.sfx = new Sfx();
+    this.world = createWorldData();
+    this.renderer.world = this.world;
+    this.enemies = [];
+    this.parts = [];
+    this.keys = {};
+    this.input = { move: { x: 0, z: 0 }, fire: false, pointer: { active: false, x: 0, y: 0 } };
+    this.flash = 0;
+    this.nearContainer = null;
+    this.nearTable = false;
     this.reloading = 0;
     this.reloadTotal = 1;
-    this.interactProgress = 0;
-    this.interactTarget = null;
-    this.tracers = [];
-    this.effects = [];
-    this.hudTimer = 0;
-    this.mapTimer = 0;
+    this.fireCd = 0;
     this.saveTimer = 0;
-    this.noiseT = 0;
-    this.input = { x: 0, y: 0, fire: false, interact: false };
-    this.keys = {};
-    this.npcLine = 0;
+    this.dustTimer = 0;
+    this.killCount = 0;
+    this.lootSeq = 0;
+    this.state = this.freshState('بازمانده', 'm');
+    this.player = this.makePlayer();
+    this.rashid = { x: -2.4, z: -1.1, sprite: 'rashid', h: 2.35, walk: 0, moving: false, idle: 0, flip: false };
+    this.bindKeys();
+  }
 
-    const sc = new THREE.Scene();
-    this.scene = sc;
-    sc.background = new THREE.Color('#756c60');
-    sc.fog = new THREE.FogExp2('#7c7367', 0.0068);
-
-    this.hemi = new THREE.HemisphereLight('#a9bdd4', '#5c4a36', 1.3);
-    sc.add(this.hemi);
-    this.ambient = new THREE.AmbientLight('#7b8088', 0.42);
-    sc.add(this.ambient);
-    this.sun = new THREE.DirectionalLight('#ffd9b0', 3.2);
-    this.sun.castShadow = true;
-    const mobile = /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
-    this.mobile = mobile;
-    this.sun.shadow.mapSize.set(mobile ? 1024 : 2048, mobile ? 1024 : 2048);
-    const sca = this.sun.shadow.camera;
-    sca.left = -24; sca.right = 24; sca.top = 24; sca.bottom = -24; sca.near = 1; sca.far = 90;
-    this.sun.shadow.bias = -0.0009;
-    this.sun.shadow.normalBias = 0.02;
-    sc.add(this.sun, this.sun.target);
-
-    this.world = createWorld(sc);
-
-    // player character
-    const pr = profile;
-    this.char = M.createCharacter({ gender: pr.gender, jacket: pr.jacket, skin: pr.skin });
-    sc.add(this.char);
-    this.pos = new THREE.Vector3(save.pos?.x ?? 0, 0, save.pos?.z ?? -1.5);
-    this.rotY = Math.PI;
-    this.hp = Math.max(1, save.hp ?? MAX_HP);
-
-    // Rashid (survivor NPC) inside the house
-    this.npc = M.createCharacter({ gender: 'male', jacket: '#3c3a33', pants: '#2a2822', skin: '#b08a66', hair: '#8f8a82', backpack: false });
-    this.npc.position.set(-4.2, 0.05, -1.0);
-    this.npc.rotation.y = Math.PI * 0.2;
-    sc.add(this.npc);
-
-    this.rigMesh = null;
-    if (this.state.rig.built) this.spawnRigMesh(this.state.rig.gpuRarity);
-
-    this.camera = new THREE.PerspectiveCamera(40, 1, 0.1, 420);
-    this.camPos = new THREE.Vector3();
-    this.camInit = false;
-    this.indoorK = this.world.insideHome(this.pos.x, this.pos.z) ? 1 : 0;
-
-    // muzzle light
-    this.muzzleLight = new THREE.PointLight('#ffc27a', 0, 9, 2);
-    sc.add(this.muzzleLight);
-
-    // enemies
-    this.enemies = [];
-    this.spawnEnemies();
-
-    // restore state
-    this.state.coins = this.state.coins || 0;
-    this.state.inv = this.state.inv || [];
-    this.nextUid = 1;
-    for (const e of this.state.inv) this.nextUid = Math.max(this.nextUid, (e.uid || 0) + 1);
-    for (const id of this.state.searched || []) {
-      const c = this.world.containers.find((cc) => cc.id === id);
-      if (c) c.searched = true;
-    }
-    this.equippedUid = this.state.equippedUid || null;
-    const eq = this.invEntry(this.equippedUid);
-    if (eq && isWeaponKey(eq.key)) {
-      M.attachWeapon(this.char, weaponIdOf(eq.key));
-      this.mag = WEAPONS[weaponIdOf(eq.key)].mag;
-    } else {
-      this.equippedUid = null;
-      // try to auto equip the best weapon
-      const best = this.bestWeapon();
-      if (best) this.equip(best.uid);
-    }
-    if (!this.equippedUid && !this.state.inv.some((e) => isWeaponKey(e.key)) && !this.state.starterGiven) {
-      // starter pistol given at the end of the intro
-      this.state.starterGiven = true;
-    }
-
-    // keyboard
-    this.onKeyDown = (e) => {
-      this.keys[e.code] = true;
-      if (e.code === 'KeyR') this.startReload();
-      if (e.code === 'KeyI' && this.state.pausedByModal === undefined) this.ui.toggleInventory();
+  freshState(name, gender) {
+    return {
+      name, gender,
+      coins: 0,
+      hp: MAX_HP,
+      inv: [],
+      weapons: [{ key: 'weapon:pistol', rarity: 'common', dur: WEAPONS.pistol.durability, maxDur: WEAPONS.pistol.durability, mag: WEAPONS.pistol.mag }],
+      cur: 0,
+      rig: { built: false, gpu: null, pending: 0, last: Date.now() },
+      pos: { x: 0, z: 6.6 },
+      playTime: 0,
+      created: Date.now(),
     };
-    this.onKeyUp = (e) => { this.keys[e.code] = false; };
-    window.addEventListener('keydown', this.onKeyDown);
-    window.addEventListener('keyup', this.onKeyUp);
   }
 
-  /* ------------------------------- inventory helpers ------------------------------- */
-  invEntry(uid) { return this.state.inv.find((e) => e.uid === uid); }
-  invCount() { return this.state.inv.length; }
-  addEntry(entry) {
-    const enh = { ...entry };
-    if (enh.key === 'coin') { this.state.coins += enh.n || 0; return true; }
-    const stackable = !isWeaponKey(enh.key) && !enh.key.startsWith('gpu_');
-    if (stackable) {
-      const ex = this.state.inv.find((e) => e.key === enh.key && e.rarity === enh.rarity && e.uid);
-      if (ex) { ex.n = Math.min(999, (ex.n || 1) + (enh.n || 1)); return true; }
-    }
-    if (this.state.inv.length >= INV_CAP) return false;
-    enh.uid = this.nextUid++;
-    if (enh.n === undefined) enh.n = 1;
-    this.state.inv.push(enh);
-    return true;
-  }
-  addLoot(loot) {
-    let added = 0, full = false;
-    for (const item of loot) {
-      if (this.addEntry(item)) added++;
-      else full = true;
-    }
-    if (full) this.ui.toast('کوله‌پشتی پر است!');
-    this.ui.refreshIfOpen();
-    return added;
-  }
-  removeEntry(uid, count = 1) {
-    const i = this.state.inv.findIndex((e) => e.uid === uid);
-    if (i < 0) return false;
-    const e = this.state.inv[i];
-    if (!isWeaponKey(e.key) && !e.key.startsWith('gpu_') && (e.n || 1) > count) {
-      e.n -= count;
-    } else {
-      if (this.equippedUid === uid) { this.equippedUid = null; M.attachWeapon(this.char, null); this.mag = 0; }
-      this.state.inv.splice(i, 1);
-    }
-    return true;
-  }
-  countOf(key) {
-    let n = 0;
-    for (const e of this.state.inv) if (e.key === key) n += e.n || 1;
-    return n;
-  }
-  weaponEntries() {
-    return this.state.inv.filter((e) => isWeaponKey(e.key));
-  }
-  equippedDef() {
-    const e = this.invEntry(this.equippedUid);
-    return e ? WEAPONS[weaponIdOf(e.key)] : null;
-  }
-  bestWeapon() {
-    const order = { legendary: 5, epic: 4, rare: 3, uncommon: 2, common: 1 };
-    let best = null;
-    for (const e of this.weaponEntries()) {
-      if (!best || order[e.rarity] > order[best.rarity]) best = e;
-    }
-    return best;
-  }
-  equip(uid) {
-    const e = this.invEntry(uid);
-    if (!e || !isWeaponKey(e.key)) return;
-    this.equippedUid = uid;
-    this.state.equippedUid = uid;
-    const id = weaponIdOf(e.key);
-    M.attachWeapon(this.char, id);
-    this.mag = WEAPONS[id].mag;
-    this.reloading = 0;
-    this.ui.refreshIfOpen();
-    this.ui.toast('تجهیز شد: ' + WEAPONS[id].name);
-  }
-  useItem(uid) {
-    const e = this.invEntry(uid);
-    if (!e) return;
-    const def = getDef(e.key);
-    if (def && def.type === 'food') {
-      if (this.hp >= MAX_HP) { this.ui.toast('سلامتی کامل است.'); return; }
-      this.hp = Math.min(MAX_HP, this.hp + def.heal);
-      this.removeEntry(uid, 1);
-      this.ui.toast(`${def.name} استفاده شد (+${def.heal})`);
-      this.ui.refreshIfOpen();
-    }
+  makePlayer() {
+    return {
+      x: this.state.pos.x, z: this.state.pos.z, sprite: this.state.gender === 'f' ? 'hero_f' : 'hero_m',
+      h: 2.65, walk: 0, moving: false, flip: false, idle: 0, hitFlash: 0,
+      facing: { x: 0, z: 1 }, aim: { x: 0, z: 1 },
+    };
   }
 
-  /* ------------------------------- mining rig ------------------------------- */
-  rigRate() {
-    const r = this.state.rig;
-    if (!r.built) return 0;
-    return (ITEMS[r.gpuKey]?.hash || 0) * MINING_RATE;
-  }
-  rigPending() {
-    const r = this.state.rig;
-    if (!r.built) return 0;
-    const secs = Math.min((Date.now() - r.lastCollect) / 1000, MINING_CAP);
-    return Math.max(0, secs) * this.rigRate();
-  }
-  rigHourly() { return Math.round(this.rigRate() * 3600); }
-  rigMissing() {
-    const need = { case: 1, motherboard: 1, psu: 1, monitor: 1 };
-    const have = this.state.inv.filter((e) => e.key.startsWith('gpu_'));
-    const haveParts = {};
-    for (const part of RIG_PARTS) haveParts[part] = part === 'gpu' ? have.length : this.countOf(part);
-    return { need, haveParts, gpuCount: have.length };
-  }
-  buildRig(gpuUid) {
-    if (this.state.rig.built) return false;
-    const m = this.rigMissing();
-    if (m.gpuCount < 1 || m.haveParts.case < 1 || m.haveParts.motherboard < 1 || m.haveParts.psu < 1 || m.haveParts.monitor < 1) return false;
-    const gpu = gpuUid ? this.invEntry(gpuUid) : this.state.inv.find((e) => e.key.startsWith('gpu_'));
-    if (!gpu) return false;
-    for (const part of ['case', 'motherboard', 'psu', 'monitor']) {
-      const entry = this.state.inv.find((e) => e.key === part);
-      if (entry) this.removeEntry(entry.uid, 1);
-    }
-    this.removeEntry(gpu.uid, 1);
-    this.state.rig = { built: true, gpuKey: gpu.key, gpuRarity: gpu.rarity, lastCollect: Date.now() };
-    this.spawnRigMesh(gpu.rarity);
-    this.ui.toast('دستگاه ماین ساخته شد! حالا سکه تولید می‌کند.');
-    this.save();
-    return true;
-  }
-  spawnRigMesh(rarity) {
-    if (this.rigMesh) this.scene.remove(this.rigMesh);
-    const rig = M.createMiningRig(rarity);
-    rig.position.copy(this.world.home.miningAnchor);
-    this.scene.add(rig);
-    this.rigMesh = rig;
-    this.rigLightBase = rig.userData.glow.intensity;
-  }
-  claimCoins() {
-    if (!this.state.rig.built) return 0;
-    const p = Math.floor(this.rigPending());
-    if (p <= 0) { this.ui.toast('هنوز سکه‌ای تولید نشده.'); return 0; }
-    this.state.coins += p;
-    this.state.rig.lastCollect = Date.now();
-    this.ui.toast(`${p} سکه جمع شد.`);
-    this.save();
-    return p;
-  }
-
-  /* ------------------------------- enemies ------------------------------- */
-  spawnEnemies() {
-    const rng = mulberry32(99173);
-    for (let i = 0; i < this.world.enemySpawns.length; i++) {
-      const s = this.world.enemySpawns[i];
-      const isRaider = s.type === 'raider';
-      const female = rng() < 0.35;
-      let char;
-      let weaponId = null;
-      let hp, speed, dmg, aggro;
-      if (isRaider) {
-        const jackets = ['#3a2c26', '#2f3540', '#43322f', '#2b3330'];
-        char = M.createCharacter({
-          gender: female ? 'female' : 'male', mask: true,
-          jacket: jackets[Math.floor(rng() * jackets.length)], pants: '#1d2024',
-          skin: '#7a6a5a', hair: '#101010', packColor: '#35291f',
-        });
-        const roll = rng();
-        weaponId = roll < 0.5 ? 'smg' : roll < 0.82 ? 'shotgun' : 'rifle';
-        M.attachWeapon(char, weaponId);
-        hp = 85 + Math.floor(rng() * 25);
-        speed = 2.7;
-        dmg = 12;
-        aggro = 25;
-      } else {
-        const jackets = ['#3d3b32', '#343a3a', '#453b34', '#2f3630'];
-        char = M.createCharacter({
-          gender: female ? 'female' : 'male',
-          jacket: jackets[Math.floor(rng() * jackets.length)], pants: '#25251f',
-          skin: '#828a76', hair: '#22201b', backpack: false,
-        });
-        hp = 55 + Math.floor(rng() * 15);
-        speed = 1.55 + rng() * 0.4;
-        dmg = 9;
-        aggro = 18;
-      }
-      char.position.set(s.x, 0, s.z);
-      char.rotation.y = rng() * Math.PI * 2;
-      this.scene.add(char);
-      const bar = this.makeHpBar();
-      this.scene.add(bar);
-      this.enemies.push({
-        id: 'e' + i, type: s.type, char, pos: new THREE.Vector3(s.x, 0, s.z),
-        rotY: char.rotation.y, hp, maxHp: hp, alive: true, speed, dmg, aggro,
-        state: 'idle', attackCd: 0, deathT: 0, wanderT: rng() * 5, wander: null,
-        home: { x: s.x, z: s.z }, bar, pack: s.pack, rng: mulberry32(i * 7717 + 3),
-      });
-    }
-  }
-  makeHpBar() {
-    const g = new THREE.Group();
-    const bg = new THREE.Mesh(new THREE.PlaneGeometry(0.95, 0.11), new THREE.MeshBasicMaterial({ color: '#101214', transparent: true, opacity: 0.85, depthTest: false, depthWrite: false }));
-    bg.renderOrder = 8;
-    const fg = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 0.065), new THREE.MeshBasicMaterial({ color: '#cf5c3e', depthTest: false, depthWrite: false }));
-    fg.position.z = 0.002;
-    fg.renderOrder = 9;
-    g.add(bg, fg);
-    g.userData = { fg };
-    g.visible = false;
-    return g;
-  }
-  setBar(e) {
-    const bar = e.bar;
-    bar.visible = e.alive && e.hp < e.maxHp;
-    if (!bar.visible) return;
-    bar.position.set(e.pos.x, 2.08, e.pos.z);
-    bar.quaternion.copy(this.camera.quaternion);
-    const k = Math.max(0.001, e.hp / e.maxHp);
-    bar.userData.fg.scale.x = k;
-    bar.userData.fg.position.x = -(1 - k) * 0.45;
-  }
-  updateEnemies(dt) {
-    const px = this.pos.x, pz = this.pos.z;
-    for (const e of this.enemies) {
-      if (!e.alive) {
-        if (e.deathT < 1) {
-          e.deathT += dt;
-          e.char.rotation.x = Math.min(Math.PI / 2, e.deathT * 4.5);
-        }
-        e.bar.visible = false;
-        continue;
-      }
-      const dx = px - e.pos.x, dz = pz - e.pos.z;
-      const dist = Math.hypot(dx, dz);
-      if (dist > 75) { e.bar.visible = false; continue; }
-      e.attackCd -= dt;
-      let moving = false;
-      let targetRot = e.rotY;
-
-      // the home + yard is a safe zone: enemies do not chase into it
-      const safeZone = px > -9.5 && px < 9.5 && pz > 4 && pz < 25;
-      if (dist < e.aggro && !safeZone) e.state = 'chase';
-      else if (dist > e.aggro * 1.7 || safeZone) e.state = 'idle';
-
-      if (e.state === 'chase') {
-        targetRot = Math.atan2(dx, dz);
-        const closeEnough = e.type === 'walker' ? dist < 1.45 : dist < 7.5;
-        if (!closeEnough) {
-          const step = e.speed * dt;
-          e.pos.x += (dx / dist) * step;
-          e.pos.z += (dz / dist) * step;
-          moving = true;
-        }
-        this.world.resolve(e.pos, 0.35);
-        // attacks
-        if (e.type === 'walker') {
-          if (dist < 1.8 && e.attackCd <= 0) {
-            e.attackCd = 1.3;
-            this.damagePlayer(7 + e.dmg * 0.4 + e.rng() * 4);
-          }
-        } else {
-          if (dist < 2.0 && e.attackCd <= 0) {
-            e.attackCd = 1.2;
-            this.damagePlayer(8 + e.rng() * 5);
-          } else if (dist >= 2.0 && dist < 16 && e.attackCd <= 0) {
-            e.attackCd = 1.75 + e.rng() * 0.6;
-            const from = new THREE.Vector3(e.pos.x, 1.35, e.pos.z);
-            const to = new THREE.Vector3(px, 1.25, pz);
-            this.spawnTracer(from, to);
-            if (e.rng() < 0.52) this.damagePlayer(7 + e.rng() * 6);
-          }
-        }
-      } else {
-        // idle wander
-        e.wanderT -= dt;
-        if (e.wanderT <= 0) {
-          e.wanderT = 4 + e.rng() * 5;
-          const a = e.rng() * Math.PI * 2;
-          const r = 2 + e.rng() * 5;
-          e.wander = { x: e.home.x + Math.cos(a) * r, z: e.home.z + Math.sin(a) * r };
-        }
-        if (e.wander) {
-          const wx = e.wander.x - e.pos.x, wz = e.wander.z - e.pos.z;
-          const wd = Math.hypot(wx, wz);
-          if (wd > 0.4) {
-            e.pos.x += (wx / wd) * e.speed * 0.35 * dt;
-            e.pos.z += (wz / wd) * e.speed * 0.35 * dt;
-            targetRot = Math.atan2(wx, wz);
-            moving = true;
-          }
-        }
-        this.world.resolve(e.pos, 0.35);
-      }
-      e.rotY = lerpAngle(e.rotY, targetRot, Math.min(1, dt * 6));
-      e.char.position.set(e.pos.x, 0, e.pos.z);
-      e.char.rotation.y = e.rotY;
-      M.animateCharacter(e.char, dt, moving, e.speed > 2 ? 1.25 : 0.8, e.type === 'raider' && e.state === 'chase' && dist > 2 && dist < 16);
-      this.setBar(e);
-    }
-  }
-  findTarget(maxRange) {
-    const fx = Math.sin(this.rotY), fz = Math.cos(this.rotY);
-    let best = null, bestScore = 1e9;
-    for (const e of this.enemies) {
-      if (!e.alive) continue;
-      const dx = e.pos.x - this.pos.x, dz = e.pos.z - this.pos.z;
-      const d = Math.hypot(dx, dz);
-      if (d > maxRange) continue;
-      const dot = (dx * fx + dz * fz) / (d || 1);
-      const ang = Math.acos(Math.max(-1, Math.min(1, dot)));
-      if (ang > 1.0 && d > 2.6) continue;
-      const score = ang + d * 0.03;
-      if (score < bestScore) { bestScore = score; best = e; }
-    }
-    return best;
-  }
-  damageEnemy(e, dmg) {
-    e.hp -= dmg;
-    this.spawnBlood(e.pos.x, 1.2, e.pos.z);
-    if (e.hp <= 0) {
-      e.alive = false;
-      e.state = 'dead';
-      e.deathT = 0.001;
-      e.bar.visible = false;
-      this.state.kills = (this.state.kills || 0) + 1;
-      const loot = rollLoot('body');
-      this.ui.showLoot(loot, e.type === 'raider' ? 'راهزن از پای درآمد' : 'خاکسترنشین از پای درآمد');
-    }
-  }
-  damagePlayer(dmg) {
-    if (this.dead) return;
-    this.hp = Math.max(0, this.hp - Math.round(dmg));
-    this.ui.hurtFlash();
-    if (this.hp <= 0) this.die();
-  }
-  die() {
-    this.dead = true;
-    this.reloading = 0;
-    this.ui.showDeath();
-  }
-  respawn() {
-    const penalty = Math.floor(this.state.coins * 0.1);
-    this.state.coins -= penalty;
-    this.hp = MAX_HP;
-    this.dead = false;
-    this.pos.set(0, 0, -1.5);
-    this.rotY = Math.PI;
-    const def = this.equippedDef();
-    if (def) this.mag = def.mag;
-    this.camInit = false;
-    this.ui.hideDeath(penalty);
-    this.save();
-  }
-
-  /* ------------------------------- effects ------------------------------- */
-  spawnTracer(from, to) {
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute([from.x, from.y, from.z, to.x, to.y, to.z], 3));
-    const mat = new THREE.LineBasicMaterial({ color: '#ffd28a', transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false });
-    const line = new THREE.Line(geo, mat);
-    this.scene.add(line);
-    this.tracers.push({ line, mat, life: 0.07, max: 0.07 });
-  }
-  spawnBlood(x, y, z) {
-    const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: T.glowTex(), color: '#7c1b12', transparent: true, opacity: 0.85, depthWrite: false }));
-    s.position.set(x + (Math.random() - 0.5) * 0.3, y + Math.random() * 0.3, z + (Math.random() - 0.5) * 0.3);
-    s.scale.setScalar(0.75);
-    this.scene.add(s);
-    this.effects.push({ obj: s, life: 0.28, max: 0.28, rise: 0.7 });
-  }
-  updateEffects(dt) {
-    for (let i = this.tracers.length - 1; i >= 0; i--) {
-      const t = this.tracers[i];
-      t.life -= dt;
-      t.mat.opacity = Math.max(0, t.life / t.max) * 0.9;
-      if (t.life <= 0) {
-        this.scene.remove(t.line);
-        t.line.geometry.dispose();
-        t.mat.dispose();
-        this.tracers.splice(i, 1);
-      }
-    }
-    for (let i = this.effects.length - 1; i >= 0; i--) {
-      const e = this.effects[i];
-      e.life -= dt;
-      e.obj.position.y += e.rise * dt;
-      e.obj.material.opacity = Math.max(0, e.life / e.max) * 0.85;
-      if (e.life <= 0) {
-        this.scene.remove(e.obj);
-        e.obj.material.dispose();
-        this.effects.splice(i, 1);
-      }
-    }
-  }
-
-  /* ------------------------------- shooting ------------------------------- */
-  startReload() {
-    const def = this.equippedDef();
-    if (!def || this.reloading > 0 || this.dead) return;
-    if (this.mag >= def.mag) return;
-    this.reloading = def.reload;
-    this.reloadTotal = def.reload;
-  }
-  tryFire() {
-    if (this.dead || this.reloading > 0) return;
-    const now = performance.now() / 1000;
-    const entry = this.invEntry(this.equippedUid);
-    if (!entry || !isWeaponKey(entry.key)) {
-      // fists
-      if (now - this.lastShot < 0.65) return;
-      this.lastShot = now;
-      this.aimTimer = 0.4;
-      const target = this.findTarget(2.2);
-      if (target) this.damageEnemy(target, 9);
-      return;
-    }
-    const def = WEAPONS[weaponIdOf(entry.key)];
-    if (this.mag <= 0) { this.startReload(); return; }
-    if (now - this.lastShot < 60 / def.rpm) return;
-    this.lastShot = now;
-    this.mag--;
-    this.aimTimer = 1.3;
-    this.shootBullets(def, entry);
-    entry.dur--;
-    if (entry.dur <= 0) this.breakWeapon(entry);
-    else if (this.mag <= 0) this.startReload();
-  }
-  shootBullets(def, entry) {
-    const fx = Math.sin(this.rotY), fz = Math.cos(this.rotY);
-    const rx = fz, rz = -fx;
-    const muzzle = new THREE.Vector3(this.pos.x + fx * 0.55 + rx * 0.22, 1.34, this.pos.z + fz * 0.55 + rz * 0.22);
-    const target = this.findTarget(def.range + 5);
-    const mult = rarityMult(entry.rarity);
-    for (let i = 0; i < def.pellets; i++) {
-      let end;
-      if (target) {
-        const dx = target.pos.x - this.pos.x, dz = target.pos.z - this.pos.z;
-        const dist = Math.hypot(dx, dz);
-        const chance = dist < 3 ? 0.96 : def.pellets > 1 ? Math.max(0.35, 0.9 - dist * 0.03) : Math.max(0.55, 0.95 - dist * 0.012);
-        if (Math.random() < chance) {
-          const dmg = def.dmg * mult * (0.88 + Math.random() * 0.24);
-          this.damageEnemy(target, dmg);
-          end = new THREE.Vector3(target.pos.x + (Math.random() - 0.5) * 0.3, 1.2 + Math.random() * 0.35, target.pos.z + (Math.random() - 0.5) * 0.3);
-        } else {
-          end = new THREE.Vector3(muzzle.x + fx * def.range * 0.8, 1.1, muzzle.z + fz * def.range * 0.8);
-        }
-      } else {
-        const sp = (Math.random() - 0.5) * 2 * def.spread;
-        const cs = Math.cos(sp), sn = Math.sin(sp);
-        const ddx = fx * cs + rx * sn, ddz = fz * cs + rz * sn;
-        end = new THREE.Vector3(muzzle.x + ddx * def.range * 0.8, 0.9 + Math.random() * 0.6, muzzle.z + ddz * def.range * 0.8);
-      }
-      this.spawnTracer(muzzle, end);
-    }
-    // muzzle flash
-    this.muzzleLight.position.set(muzzle.x, muzzle.y, muzzle.z);
-    this.muzzleLight.intensity = 9;
-    const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: T.glowTex(), color: '#ffd28a', transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending }));
-    s.position.copy(muzzle);
-    s.scale.setScalar(0.9);
-    this.scene.add(s);
-    this.effects.push({ obj: s, life: 0.06, max: 0.06, rise: 0 });
-  }
-  breakWeapon(entry) {
-    const def = WEAPONS[weaponIdOf(entry.key)];
-    this.removeEntry(entry.uid, 1);
-    this.ui.toast(`${def.name} فرسوده شد و از کار افتاد!`);
-    const best = this.bestWeapon();
-    if (best) this.equip(best.uid);
-    else { this.equippedUid = null; M.attachWeapon(this.char, null); this.mag = 0; }
-  }
-
-  /* ------------------------------- interaction ------------------------------- */
-  findInteractable() {
-    let best = null, bestD = 1e9;
-    for (const c of this.world.containers) {
-      if (c.searched) continue;
-      const d = Math.hypot(this.pos.x - c.x, this.pos.z - c.z);
-      if (d < c.radius && d < bestD) {
-        bestD = d;
-        const label = c.type === 'body' ? 'جستجوی جسد' : c.type === 'wreck' ? 'جستجوی ماشین' : c.type === 'locker' ? 'جستجوی کمد' : c.type === 'military' ? (c.label || 'جستجوی محمولهٔ نظامی') : 'جستجوی جعبه';
-        best = { kind: 'container', obj: c, label, hold: true, time: c.type === 'wreck' ? 2.2 : 1.6 };
-      }
-    }
-    for (const it of this.world.interactables) {
-      const d = Math.hypot(this.pos.x - it.x, this.pos.z - it.z);
-      if (d < it.r && d < bestD) {
-        bestD = d;
-        best = { kind: it.type, obj: it, label: it.label, hold: it.type === 'mining' ? false : it.type === 'npc' || it.type === 'stash' || it.type === 'bed' || it.type === 'door', time: it.type === 'bed' ? 1.0 : 0.8 };
-      }
-    }
-    return best;
-  }
-  triggerInteract(target) {
-    if (!target) return;
-    if (target.kind === 'container') {
-      const c = target.obj;
-      c.searched = true;
-      if (!this.state.searched) this.state.searched = [];
-      this.state.searched.push(c.id);
-      const biasType = c.type;
-      const loot = rollLoot(biasType === 'wreck' ? 'wreck' : biasType);
-      this.ui.showLoot(loot, target.label.replace('جستجوی ', ''));
-      this.save();
-    } else if (target.kind === 'mining') {
-      this.ui.openMining();
-    } else if (target.kind === 'bed') {
-      this.hp = MAX_HP;
-      this.ui.toast('استراحت کردی. سلامتی کامل شد.');
-    } else if (target.kind === 'stash') {
-      this.ui.openInventory();
-    } else if (target.kind === 'npc') {
-      const line = NPC_LINES[this.npcLine % NPC_LINES.length];
-      this.npcLine++;
-      this.ui.showDialog('راشد', line);
-    } else if (target.kind === 'door') {
-      this.ui.toast(this.world.insideHome(this.pos.x, this.pos.z) ? 'خارج از خانه: مراقب راهزنان باش.' : 'به خانه برگشتی.');
-    }
-  }
-  updateInteract(dt) {
-    const target = this.findInteractable();
-    this.interactTarget = target;
-    if (!target) {
-      this.interactProgress = 0;
-      return;
-    }
-    if (target.kind === 'container') {
-      if (this.input.interact) {
-        this.interactProgress += dt / target.time;
-        if (this.interactProgress >= 1) {
-          this.interactProgress = 0;
-          this.input.interact = false;
-          this.triggerInteract(target);
-        }
-      } else {
-        this.interactProgress = Math.max(0, this.interactProgress - dt * 2);
-      }
-    } else if (this.input.interact && !this.interactLatch) {
-      this.interactLatch = true;
-      this.triggerInteract(target);
-    }
-    if (!this.input.interact) this.interactLatch = false;
-  }
-
-  /* ------------------------------- main update ------------------------------- */
-  update(dt) {
-    dt = Math.min(dt, 0.05);
-    this.time += dt;
-
-    // keyboard -> input
-    const k = this.keys;
-    let kx = 0, ky = 0;
-    if (k.KeyA || k.ArrowLeft) kx -= 1;
-    if (k.KeyD || k.ArrowRight) kx += 1;
-    if (k.KeyW || k.ArrowUp) ky += 1;
-    if (k.KeyS || k.ArrowDown) ky -= 1;
-    let ix = this.input.x, iy = this.input.y;
-    if (kx !== 0 || ky !== 0) {
-      const l = Math.hypot(kx, ky);
-      ix = kx / l; iy = ky / l;
-    }
-    const fire = this.input.fire || !!k.Space;
-    const interact = this.input.interact || !!k.KeyE;
-
-    const len = Math.hypot(ix, iy);
-    const mag = len > 0.14 ? Math.min(1, len) : 0;
-    let moving = false;
-
-    if (!this.dead) {
-      if (mag > 0 && !this.ui.blockingInput) {
-        const dx = ix / len, dz = -iy / len;
-        const sprint = mag > 0.92 && !fire ? 1.18 : 1;
-        let speed = 4.4 * Math.min(1, mag + 0.15) * sprint;
-        if (fire) speed *= 0.72;
-        const np = { x: this.pos.x + dx * speed * dt, z: this.pos.z + dz * speed * dt };
-        this.world.resolve(np, PLAYER_RADIUS);
-        const rr = Math.hypot(np.x, np.z);
-        if (rr > WORLD_RADIUS) { np.x *= WORLD_RADIUS / rr; np.z *= WORLD_RADIUS / rr; }
-        this.pos.x = np.x; this.pos.z = np.z;
-        this.rotY = lerpAngle(this.rotY, Math.atan2(dx, dz), Math.min(1, dt * 11));
-        moving = true;
-      }
-      // combat
-      if (fire) this.tryFire();
-      if (this.reloading > 0) {
-        this.reloading -= dt;
-        if (this.reloading <= 0) {
-          this.reloading = 0;
-          const def = this.equippedDef();
-          if (def) this.mag = def.mag;
-        }
-      }
-      this.aimTimer -= dt;
-      this.updateInteract(dt);
-    }
-
-    // player visuals
-    this.char.position.set(this.pos.x, 0, this.pos.z);
-    this.char.rotation.y = this.rotY;
-    M.animateCharacter(this.char, dt, moving, 1.0, this.aimTimer > 0);
-    if (this.dead) this.char.rotation.x = Math.min(Math.PI / 2, this.char.rotation.x + dt * 4);
-    else this.char.rotation.x = 0;
-
-    // roof visibility and indoor blend
-    const inside = this.world.insideHome(this.pos.x, this.pos.z);
-    this.world.updateRoofs(this.pos);
-    const targetK = inside ? 1 : 0;
-    this.indoorK += (targetK - this.indoorK) * Math.min(1, dt * 4);
-    this.scene.fog.density = 0.0068 * (1 - this.indoorK) + 0.0022 * this.indoorK;
-    this.hemi.intensity = 1.3 * (1 - this.indoorK) + 0.85 * this.indoorK;
-    this.sun.intensity = 3.2 * (1 - this.indoorK) + 1.4 * this.indoorK;
-    this.ambient.intensity = 0.42 * (1 - this.indoorK) + 0.3 * this.indoorK;
-
-    // camera
-    const offOut = { x: 0, y: 17.5, z: 11.5 };
-    const offIn = { x: 0, y: 11.2, z: 7.6 };
-    const ox = offOut.x * (1 - this.indoorK) + offIn.x * this.indoorK;
-    const oy = offOut.y * (1 - this.indoorK) + offIn.y * this.indoorK;
-    const oz = offOut.z * (1 - this.indoorK) + offIn.z * this.indoorK;
-    const tx = this.pos.x + ox, ty = oy, tz = this.pos.z + oz;
-    if (!this.camInit) { this.camPos.set(tx, ty, tz); this.camInit = true; }
-    else {
-      const kk = Math.min(1, dt * 6);
-      this.camPos.x += (tx - this.camPos.x) * kk;
-      this.camPos.y += (ty - this.camPos.y) * kk;
-      this.camPos.z += (tz - this.camPos.z) * kk;
-    }
-    this.camera.position.copy(this.camPos);
-    this.camera.lookAt(this.pos.x, 1.15, this.pos.z);
-
-    // sun follows player for crisp shadows
-    this.sun.position.set(this.pos.x + 16, 26, this.pos.z + 11);
-    this.sun.target.position.set(this.pos.x, 0, this.pos.z);
-    this.sun.target.updateMatrixWorld();
-
-    // enemies, effects, lights
-    this.updateEnemies(dt);
-    this.updateEffects(dt);
-    this.muzzleLight.intensity = Math.max(0, this.muzzleLight.intensity - dt * 90);
-    if (this.rigMesh) {
-      const t = this.time;
-      this.rigMesh.userData.ledMat.emissiveIntensity = 2 + Math.sin(t * 3.2) * 0.7;
-      this.rigMesh.userData.glow.intensity = (this.rigLightBase || 2.2) * (0.8 + Math.sin(t * 3.2) * 0.2);
-    }
-    // NPC idle
-    if (Math.hypot(this.pos.x - this.npc.position.x, this.pos.z - this.npc.position.z) < 40) {
-      const rig = this.npc.userData.rig;
-      rig.armR.rotation.x = -0.25 + Math.sin(this.time * 1.4) * 0.15;
-      rig.head.rotation.y = Math.sin(this.time * 0.7) * 0.25;
-    }
-
-    // HUD
-    this.hudTimer += dt;
-    if (this.hudTimer > 0.1) {
-      this.hudTimer = 0;
-      this.pushHud();
-    }
-    this.mapTimer += dt;
-    if (this.mapTimer > 0.14) {
-      this.mapTimer = 0;
-      this.ui.drawMinimap(this);
-    }
-    this.saveTimer += dt;
-    if (this.saveTimer > 10) { this.saveTimer = 0; this.save(); }
-  }
-
-  pushHud() {
-    const def = this.equippedDef();
-    const entry = this.invEntry(this.equippedUid);
-    const clockMin = (18 * 60 + 30 + Math.floor(this.time * 2)) % 1440;
-    const day = 1 + Math.floor((18 * 60 + 30 + this.time * 2) / 1440);
-    const hh = String(Math.floor(clockMin / 60)).padStart(2, '0');
-    const mm = String(clockMin % 60).padStart(2, '0');
-    this.ui.updateHud({
-      hp: this.hp, maxHp: MAX_HP,
-      weaponName: def ? def.name : 'دست‌ها',
-      weaponBadge: def ? def.badge : 'H2H',
-      rarity: entry ? entry.rarity : 'common',
-      durPct: entry && def ? Math.max(0, entry.dur / entry.maxDur) : 1,
-      dur: entry ? entry.dur : 0,
-      mag: def ? this.mag : 0,
-      magSize: def ? def.mag : 0,
-      reloading: this.reloading > 0 ? 1 - this.reloading / this.reloadTotal : 0,
-      coins: this.state.coins,
-      inside: this.world.insideHome(this.pos.x, this.pos.z),
-      distanceFromHome: Math.round(Math.hypot(this.pos.x, this.pos.z)),
-      prompt: this.interactTarget && !this.dead ? this.interactTarget.label : '',
-      promptHold: this.interactTarget ? this.interactTarget.hold : false,
-      promptProgress: this.interactProgress,
-      clock: `روز ${day} — ${hh}:${mm}`,
-      threat: this.nearbyEnemies(),
-      pendingHourly: this.rigHourly(),
-      rigPending: Math.floor(this.rigPending()),
-      invCount: this.state.inv.length,
+  bindKeys() {
+    window.addEventListener('keydown', (e) => {
+      this.keys[e.code] = true;
+      if (e.code === 'KeyR') this.reload();
+      if (e.code === 'KeyE' || e.code === 'Space') { if (!e.repeat) this.ui.onInteractKey?.(); }
+      if (e.code === 'Tab') { e.preventDefault(); this.ui.openInventory?.(); }
     });
-  }
-  nearbyEnemies() {
-    let n = 0;
-    for (const e of this.enemies) if (e.alive && Math.hypot(e.pos.x - this.pos.x, e.pos.z - this.pos.z) < 26) n++;
-    return n;
+    window.addEventListener('keyup', (e) => { this.keys[e.code] = false; });
   }
 
-  resize(w, h) {
-    this.camera.aspect = w / h;
-    this.camera.updateProjectionMatrix();
+  // ================= lifecycle =================
+  resetWorld(searchedIds) {
+    for (const c of this.world.containers) {
+      c.searched = !!(searchedIds && searchedIds.includes(c.id));
+      c.items = null;
+    }
+    // remove temporary kill containers
+    this.world.containers = this.world.containers.filter((c) => !c.temp);
+    this.spawnEnemies();
+  }
+
+  spawnEnemies() {
+    this.enemies = this.world.enemies.map((e, i) => ({
+      id: i, x: e.x, z: e.z, sx: e.x, sz: e.z, sprite: 'raider', h: 2.72,
+      hp: 62, maxHp: 62, speed: 2.45 + (i % 3) * 0.18, walk: Math.random() * 6, moving: false,
+      flip: false, idle: Math.random() * 6, aggro: false, attackCd: 0, hitFlash: 0,
+      dead: false, respawn: 0, wanderT: 0, wx: 0, wz: 0, dmg: 9 + (i % 3) * 2, name: 'مهاجم',
+    }));
+  }
+
+  newGame(name, gender) {
+    this.state = this.freshState(name || 'بازمانده', gender || 'm');
+    this.resetWorld([]);
+    this.parts = [];
+    this.player = this.makePlayer();
+    this.player.x = 0; this.player.z = 6.6;
+    this.flash = 0; this.reloading = 0; this.fireCd = 0;
+    this.save();
+  }
+
+  startPlaying(snapCamera) {
+    this.player.x = this.state.pos.x; this.player.z = this.state.pos.z;
+    this.renderer.updateCamera(this.player.x, this.player.z, 1, snapCamera !== false);
+    this.saveTimer = 0;
+  }
+
+  loadSave() {
+    try {
+      const raw = localStorage.getItem(STORE_KEY);
+      if (!raw) return false;
+      const s = JSON.parse(raw);
+      if (!s || !s.name) return false;
+      const st = this.freshState(s.name, s.gender === 'f' ? 'f' : 'm');
+      Object.assign(st, s);
+      st.hp = Math.max(1, Math.min(MAX_HP, s.hp ?? MAX_HP));
+      st.inv = Array.isArray(s.inv) ? s.inv : [];
+      st.weapons = Array.isArray(s.weapons) && s.weapons.length ? s.weapons : st.weapons;
+      st.rig = Object.assign({ built: false, gpu: null, pending: 0, last: Date.now() }, s.rig || {});
+      // offline mining
+      if (st.rig.built && st.rig.gpu && ITEMS[st.rig.gpu]) {
+        const rate = ITEMS[st.rig.gpu].hash * MINING_RATE;
+        const elapsed = Math.max(0, Math.min(OFFLINE_CAP_S, (Date.now() - (st.rig.last || Date.now())) / 1000));
+        st.rig.pending = (st.rig.pending || 0) + rate * elapsed;
+        st.rig.last = Date.now();
+      }
+      st.pos = st.pos && typeof st.pos.x === 'number' ? st.pos : { x: 0, z: 6.6 };
+      this.state = st;
+      this.resetWorld(s.searched || []);
+      this.parts = [];
+      this.player = this.makePlayer();
+      return true;
+    } catch (e) { return false; }
+  }
+
+  hasSave() { try { return !!localStorage.getItem(STORE_KEY); } catch (e) { return false; } }
+
+  continueGame() {
+    if (!this.loadSave()) return false;
+    this.renderer.updateCamera(this.player.x, this.player.z, 1, true);
+    return true;
   }
 
   save() {
-    if (this.state) {
-      this.state.pos = { x: this.pos.x, z: this.pos.z };
-      this.state.hp = this.hp;
-      this.state.equippedUid = this.equippedUid;
-      this.state.time = this.time;
-    }
-    this.ui.persist(this.state);
+    try {
+      const d = {
+        ...this.state,
+        hp: Math.round(this.state.hp),
+        rig: { ...this.state.rig, last: Date.now(), pending: this.rigPendingRaw() },
+        pos: { x: this.player.x, z: this.player.z },
+        searched: this.world.containers.filter((c) => c.searched && !c.temp).map((c) => c.id),
+      };
+      delete d.temp;
+      localStorage.setItem(STORE_KEY, JSON.stringify(d));
+    } catch (e) { /* storage full or blocked */ }
   }
 
-  dispose() {
-    window.removeEventListener('keydown', this.onKeyDown);
-    window.removeEventListener('keyup', this.onKeyUp);
-    this.scene.traverse((o) => {
-      if (o.geometry) o.geometry.dispose();
-    });
+  rigRate() {
+    const r = this.state.rig;
+    if (!r.built || !r.gpu || !ITEMS[r.gpu]) return 0;
+    return ITEMS[r.gpu].hash * MINING_RATE; // coins per second
   }
+  rigPendingRaw() {
+    const r = this.state.rig;
+    if (!r.built) return 0;
+    const el = Math.max(0, Math.min(OFFLINE_CAP_S, (Date.now() - (r.last || Date.now())) / 1000));
+    return (r.pending || 0) + this.rigRate() * el;
+  }
+
+  // ================= inventory =================
+  addItem(key, rarity, n = 1) {
+    if (key === 'coin') { this.state.coins += n; return; }
+    if (isWeaponKey(key)) {
+      const w = makeWeapon(weaponIdOf(key), rarity);
+      w.mag = WEAPONS[weaponIdOf(key)].mag;
+      this.state.weapons.push(w);
+      return;
+    }
+    const found = this.state.inv.find((i) => i.key === key && i.rarity === rarity);
+    if (found) found.n += n; else this.state.inv.push({ key, rarity, n });
+  }
+  countItem(key, rarity) {
+    return this.state.inv.filter((i) => i.key === key && (!rarity || i.rarity === rarity)).reduce((a, i) => a + i.n, 0);
+  }
+  consumeItem(key, rarity, n = 1) {
+    for (let i = this.state.inv.length - 1; i >= 0 && n > 0; i--) {
+      const it = this.state.inv[i];
+      if (it.key === key && (!rarity || it.rarity === rarity)) {
+        const take = Math.min(it.n, n);
+        it.n -= take; n -= take;
+        if (it.n <= 0) this.state.inv.splice(i, 1);
+      }
+    }
+  }
+
+  useItem(idx) {
+    const it = this.state.inv[idx];
+    if (!it) return;
+    const def = getDef(it.key);
+    if (def && def.heal) {
+      if (this.state.hp >= MAX_HP) { this.ui.toast('سلامتی کامل است'); return; }
+      this.state.hp = Math.min(MAX_HP, this.state.hp + def.heal);
+      it.n--; if (it.n <= 0) this.state.inv.splice(idx, 1);
+      this.sfx.pickup();
+      this.addText(this.player.x, this.player.z - 1, '+' + def.heal, '#7fd67f');
+      this.ui.refreshInventory?.();
+    } else {
+      this.ui.toast('این آیتم مصرف‌شدنی نیست');
+    }
+  }
+
+  // ================= containers & looting =================
+  openContainer(c) {
+    if (!c) return;
+    if (c.items == null) c.items = rollLoot(c.type);
+    c.items = c.items.map((e) => ({ ...e, uid: Math.random().toString(36).slice(2) }));
+    if (!c.items.length) {
+      c.searched = true;
+      this.ui.toast(infoLabel(c) + ' خالی بود');
+      return;
+    }
+    this.sfx.pickup();
+    this.ui.openLoot(c);
+  }
+
+  takeLoot(entry, all) {
+    const c = this.ui.lootContainer;
+    if (!c || !c.items) return;
+    const list = all ? c.items.slice() : [entry];
+    let took = false;
+    for (const e of list) {
+      if (e.key === 'coin') { this.state.coins += e.n; this.addText(this.player.x, this.player.z - 1, '+' + e.n + ' سکه', '#ffc46a'); }
+      else this.addItem(e.key, e.rarity, e.n);
+      c.items = c.items.filter((x) => x !== e);
+      took = true;
+    }
+    if (took) {
+      this.sfx.pickup();
+      if (c.type === 'body' || c.type === 'military' || c.type === 'special') c.searched = true;
+      if (!c.items.length) c.searched = true;
+      this.ui.refreshLoot?.();
+      this.ui.refreshInventory?.();
+    }
+  }
+
+  // ================= mining =================
+  buildRig(gpuKey) {
+    const need = ['case', 'motherboard', 'psu', 'monitor'];
+    for (const k of need) if (this.countItem(k) < 1) { this.ui.toast('قطعهٔ ' + ITEMS[k].name + ' را ندارید'); return false; }
+    if (!gpuKey || this.countItem(gpuKey) < 1) { this.ui.toast('کارت گرافیک انتخاب‌شده را ندارید'); return false; }
+    for (const k of need) this.consumeItem(k, null, 1);
+    this.consumeItem(gpuKey, null, 1);
+    this.state.rig = { built: true, gpu: gpuKey, pending: 0, last: Date.now() };
+    this.sfx.build();
+    this.ui.toast('دستگاه ماین ساخته شد و شروع به تولید سکه کرد');
+    this.save();
+    return true;
+  }
+
+  claimRig() {
+    const r = this.state.rig;
+    if (!r.built) return 0;
+    const total = Math.floor(this.rigPendingRaw());
+    if (total < 1) { this.ui.toast('هنوز سکه‌ای تولید نشده'); return 0; }
+    this.state.coins += total;
+    r.pending = 0; r.last = Date.now();
+    this.sfx.coin();
+    this.addText(3.3, -2.7, '+' + total + ' سکه', '#ffc46a');
+    this.ui.toast(total.toLocaleString('fa-IR') + ' سکه دریافت شد');
+    this.save();
+    return total;
+  }
+
+  // ================= weapons =================
+  curWeapon() { return this.state.weapons[this.state.cur] || null; }
+
+  reload() {
+    const w = this.curWeapon();
+    if (!w || this.reloading > 0) return;
+    const def = WEAPONS[weaponIdOf(w.key)];
+    if (w.mag >= def.mag) return;
+    this.reloading = def.reload; this.reloadTotal = def.reload;
+    this.sfx.reload();
+  }
+
+  shoot() {
+    const w = this.curWeapon();
+    if (!w || this.reloading > 0 || this.fireCd > 0) return;
+    const def = WEAPONS[weaponIdOf(w.key)];
+    if (w.mag <= 0) { this.reload(); return; }
+    this.fireCd = 60 / def.rpm;
+    w.mag--;
+    w.dur--;
+    this.flash = 0.09;
+    this.sfx.shot(def.pellets > 1 ? 'shotgun' : weaponIdOf(w.key) === 'smg' ? 'smg' : (def.dmg > 40 ? 'heavy' : 'pistol'));
+
+    const p = this.player;
+    const aim = this.aimDir();
+    const mx = p.x + aim.x * 0.7, mz = p.z + aim.z * 0.7 - 1.05;
+    const baseAngle = Math.atan2(aim.z, aim.x);
+    this.parts.push({ kind: 'flash', x: mx, z: mz, life: 0.07, max: 0.07, size: 0.55, over: true, rot: baseAngle });
+    this.parts.push({ kind: 'flash', x: mx + aim.x * 0.15, z: mz + aim.z * 0.15, life: 0.05, max: 0.05, size: 0.3, over: true, rot: baseAngle });
+    // tiny recoil
+    p.recoil = 0.12;
+
+    let hitAny = false;
+    for (let i = 0; i < (def.pellets || 1); i++) {
+      const spread = (Math.random() - 0.5) * 2 * def.spread * (def.pellets > 1 ? 3.2 : 1);
+      const ang = baseAngle + spread;
+      const dx = Math.cos(ang), dz = Math.sin(ang);
+      // find nearest enemy along the ray
+      let best = null, bestT = def.range;
+      for (const e of this.enemies) {
+        if (e.dead) continue;
+        const ex = e.x - p.x, ez = e.z - p.z;
+        const t = ex * dx + ez * dz;
+        if (t < 0.3 || t > def.range) continue;
+        const perp = Math.abs(ex * dz - ez * dx);
+        const radius = 0.55 + t * def.spread * 0.4;
+        if (perp < radius && t < bestT) { bestT = t; best = e; }
+      }
+      const endX = p.x + dx * (best ? bestT : def.range), endZ = p.z + dz * (best ? bestT : def.range) - 1.0;
+      this.parts.push({ kind: 'tracer', x: mx, z: mz, x0: mz, z0: mz, x1: endX, z1: endZ, life: 0.07, max: 0.07, over: true });
+      this.parts[this.parts.length - 1].z0 = mz;
+      if (best) {
+        hitAny = true;
+        const dmg = def.dmg * rarityMult(w.rarity) * (0.9 + Math.random() * 0.2);
+        this.damageEnemy(best, dmg, dx, dz);
+      }
+    }
+    if (hitAny) this.sfx.hit();
+
+    if (w.dur <= 0) {
+      this.ui.toast(def.name + ' شکست');
+      this.state.weapons.splice(this.state.cur, 1);
+      this.state.cur = Math.max(0, Math.min(this.state.cur, this.state.weapons.length - 1));
+      this.reloading = 0;
+    } else if (w.mag <= 0) {
+      this.reload();
+    }
+    this.fireCd = Math.max(this.fireCd, 1 / 30);
+    this.syncCur();
+  }
+
+  syncCur() {
+    // keep the selected weapon index valid
+    if (this.state.cur >= this.state.weapons.length) this.state.cur = Math.max(0, this.state.weapons.length - 1);
+  }
+
+  damageEnemy(e, dmg, dx, dz) {
+    e.hp -= dmg;
+    e.hitFlash = 0.12;
+    e.aggro = true;
+    const ang = Math.atan2(dz, dx);
+    for (let i = 0; i < 7; i++) {
+      const a = ang + (Math.random() - 0.5) * 1.6;
+      const sp = 1.2 + Math.random() * 2.6;
+      this.parts.push({ kind: 'blood', x: e.x + (Math.random() - 0.5) * 0.3, z: e.z - 1.0 + (Math.random() - 0.5) * 0.5, vx: Math.cos(a) * sp, vz: Math.sin(a) * sp * 0.6, life: 0.35 + Math.random() * 0.3, max: 0.65, size: 0.09 + Math.random() * 0.08, over: false });
+    }
+    this.addText(e.x + (Math.random() - 0.5) * 0.5, e.z - 2.2, String(Math.round(dmg)), '#ffd27a');
+    if (e.hp <= 0 && !e.dead) this.killEnemy(e);
+  }
+
+  killEnemy(e) {
+    e.dead = true;
+    e.aggro = false;
+    e.respawn = 55 + Math.random() * 45;
+    this.killCount++;
+    // corpse becomes a lootable body
+    const id = 'kill_' + (++this.lootSeq);
+    this.world.containers.push({ id, type: 'body', x: e.x, z: e.z, r: 1.4, searched: false, items: null, temp: true });
+    this.addText(e.x, e.z - 2.4, 'کشته شد', '#ff8f6a');
+    this.save();
+  }
+
+  aimDir() {
+    // pointer aim (desktop) > auto aim at nearest enemy (touch/desktop fallback) > facing
+    const p = this.player;
+    if (this.input.pointer && this.input.pointer.active) {
+      const w = this.renderer.screenToWorld(this.input.pointer.x, this.input.pointer.y);
+      const dx = w.x - p.x, dz = w.z - (p.z - 1.0);
+      const d = Math.hypot(dx, dz);
+      if (d > 0.2) { p.aim.x = dx / d; p.aim.z = dz / d; return p.aim; }
+    }
+    const e = this.nearestEnemy(11);
+    if (e) {
+      const dx = e.x - p.x, dz = (e.z - 1.0) - (p.z - 1.0);
+      const d = Math.hypot(dx, dz) || 1;
+      p.aim.x = dx / d; p.aim.z = dz / d;
+      return p.aim;
+    }
+    return p.facing;
+  }
+
+  nearestEnemy(maxDist) {
+    let best = null, bd = maxDist || 999;
+    for (const e of this.enemies) {
+      if (e.dead) continue;
+      const d = Math.hypot(e.x - this.player.x, e.z - this.player.z);
+      if (d < bd) { bd = d; best = e; }
+    }
+    return best;
+  }
+
+  // ================= particles helpers =================
+  addText(x, z, text, color) {
+    this.parts.push({ kind: 'text', x, z, text, color, life: 0.9, max: 0.9, over: true });
+  }
+  addDust(x, z) {
+    this.parts.push({ kind: 'dust', x: x + (Math.random() - 0.5) * 0.3, z: z + 0.05, vx: (Math.random() - 0.5) * 0.4, vz: -0.2 - Math.random() * 0.3, life: 0.55, max: 0.55, size: 0.26 + Math.random() * 0.14, over: false });
+  }
+
+  // ================= main update =================
+  update(dt) {
+    const st = this.state, p = this.player, w = this.world;
+    dt = Math.min(dt, 0.05);
+    st.playTime += dt;
+
+    // ---- player input ----
+    let ix = 0, iz = 0;
+    const k = this.keys;
+    if (k.KeyA || k.ArrowLeft) ix -= 1;
+    if (k.KeyD || k.ArrowRight) ix += 1;
+    if (k.KeyW || k.ArrowUp) iz -= 1;
+    if (k.KeyS || k.ArrowDown) iz += 1;
+    ix += this.input.move.x; iz += this.input.move.z;
+    const il = Math.hypot(ix, iz);
+    if (il > 1) { ix /= il; iz /= il; }
+    const moving = il > 0.08;
+    const sp = PLAYER_SPEED * Math.min(1, il);
+    if (moving) {
+      let nx = p.x + ix * sp * dt, nz = p.z + iz * sp * dt;
+      // collide with static world
+      let r = collideCircle(w, nx, nz, PLAYER_R);
+      // collide with Rashid
+      const rdx = r.x - this.rashid.x, rdz = r.z - this.rashid.z;
+      const rd = Math.hypot(rdx, rdz);
+      if (rd < 0.75 && rd > 1e-4) { r.x = this.rashid.x + (rdx / rd) * 0.75; r.z = this.rashid.z + (rdz / rd) * 0.75; }
+      // collide with live enemies (soft)
+      for (const e of this.enemies) {
+        if (e.dead) continue;
+        const ex = r.x - e.x, ez = r.z - e.z, ed = Math.hypot(ex, ez);
+        if (ed < 0.8 && ed > 1e-4) { r.x = e.x + (ex / ed) * 0.8; r.z = e.z + (ez / ed) * 0.8; }
+      }
+      p.x = r.x; p.z = r.z;
+      p.facing.x = ix / il; p.facing.z = iz / il;
+      p.walk += dt * 10.5 * Math.min(1, il + 0.2);
+      if (Math.abs(ix) > 0.15) p.flip = ix < 0;
+      this.dustTimer -= dt;
+      if (this.dustTimer <= 0) { this.dustTimer = 0.24; this.addDust(p.x - p.facing.x * 0.2, p.z + 0.05); }
+    }
+    p.moving = moving;
+    p.idle = (p.idle || 0) + dt;
+    if (p.hitFlash > 0) p.hitFlash -= dt;
+    if (this.flash > 0) this.flash -= dt;
+    if (p.recoil > 0) { p.x -= p.aim.x * p.recoil * dt * 4; p.z -= p.aim.z * p.recoil * dt * 4; p.recoil -= dt; }
+    // always update aim
+    this.aimDir();
+    st.pos.x = p.x; st.pos.z = p.z;
+
+    // ---- weapon timers ----
+    if (this.fireCd > 0) this.fireCd -= dt;
+    if (this.reloading > 0) {
+      this.reloading -= dt;
+      if (this.reloading <= 0) {
+        const cw = this.curWeapon();
+        if (cw) { const d = WEAPONS[weaponIdOf(cw.key)]; cw.mag = d.mag; }
+        this.reloading = 0;
+      }
+    }
+    if (this.input.fire) this.shoot();
+
+    // ---- near container / table prompts ----
+    let near = null, nd = 1e9;
+    for (const c of w.containers) {
+      if (c.searched) continue;
+      const d = Math.hypot(c.x - p.x, c.z - p.z);
+      if (d < c.r + 0.55 && d < nd) { nd = d; near = c; }
+    }
+    this.nearContainer = near;
+    const td = Math.hypot(3.3 - p.x, -2.7 - p.z);
+    this.nearTable = td < 1.9;
+    this.prompt = near ? { kind: 'loot', label: 'جستجو', container: near }
+      : this.nearTable ? (st.rig.built ? { kind: 'rig', label: 'دریافت سکه' } : { kind: 'build', label: 'ساخت ماینر' })
+        : null;
+
+    // ---- enemies ----
+    const safe = inSafeZone(p.x, p.z);
+    for (const e of this.enemies) {
+      if (e.hitFlash > 0) e.hitFlash -= dt;
+      if (e.dead) {
+        e.respawn -= dt;
+        if (e.respawn <= 0) {
+          e.dead = false; e.hp = e.maxHp; e.x = e.sx; e.z = e.sz; e.aggro = false; e.attackCd = 0;
+        }
+        continue;
+      }
+      const dx = p.x - e.x, dz = p.z - e.z, dist = Math.hypot(dx, dz) || 0.001;
+      const canAggro = !safe && dist < 12.5;
+      if (canAggro) e.aggro = true;
+      if (safe && e.aggro) e.aggro = false;
+      if (e.aggro) {
+        if (dist > 1.25) {
+          const spd = e.speed;
+          let nx = e.x + (dx / dist) * spd * dt, nz = e.z + (dz / dist) * spd * dt;
+          let r = collideCircle(w, nx, nz, 0.38);
+          // enemies keep out of the safe zone
+          if (inSafeZone(r.x, r.z)) { r = collideCircle(w, e.x, e.z, 0.38); }
+          // do not stack on the player
+          if (Math.hypot(r.x - p.x, r.z - p.z) > 0.95) { e.x = r.x; e.z = r.z; }
+          e.moving = true; e.walk += dt * 8.5; e.flip = dx < 0;
+        } else {
+          e.moving = false;
+          e.attackCd -= dt;
+          if (e.attackCd <= 0) {
+            e.attackCd = 1.15;
+            this.hurtPlayer(e.dmg, e);
+          }
+        }
+      } else {
+        // wander around the spawn point
+        e.wanderT -= dt;
+        if (e.wanderT <= 0) {
+          e.wanderT = 2.5 + Math.random() * 4;
+          const a = Math.random() * 6.283;
+          e.wx = e.sx + Math.cos(a) * (2 + Math.random() * 5);
+          e.wz = e.sz + Math.sin(a) * (2 + Math.random() * 5);
+        }
+        const wdx = e.wx - e.x, wdz = e.wz - e.z, wd = Math.hypot(wdx, wdz);
+        if (wd > 0.4 && Math.hypot(e.x - e.sx, e.z - e.sz) < 12) {
+          const r = collideCircle(w, e.x + (wdx / wd) * e.speed * 0.38 * dt, e.z + (wdz / wd) * e.speed * 0.38 * dt, 0.38);
+          e.x = r.x; e.z = r.z;
+          e.moving = true; e.walk += dt * 5.5; e.flip = wdx < 0;
+        } else e.moving = false;
+      }
+      e.idle += dt;
+    }
+
+    // ---- rig accrual ----
+    const r = st.rig;
+    if (r.built) {
+      // keep pending coherent: pending accumulates from last settlement
+      const now = Date.now();
+      if (!r.last) r.last = now;
+      const el = Math.min(5, (now - r.last) / 1000);
+      r.pending = (r.pending || 0) + this.rigRate() * el;
+      r.last = now;
+    }
+
+    // ---- particles ----
+    for (let i = this.parts.length - 1; i >= 0; i--) {
+      const pt = this.parts[i];
+      pt.life -= dt;
+      if (pt.life <= 0) { this.parts.splice(i, 1); continue; }
+      if (pt.vx != null) { pt.x += pt.vx * dt; pt.z += pt.vz * dt; pt.vx *= 0.9; pt.vz *= 0.9; }
+      if (pt.kind === 'dust') { pt.vx *= 1.04; }
+    }
+
+    // ---- camera ----
+    this.renderer.updateCamera(p.x, p.z, dt, false);
+
+    // ---- autosave ----
+    this.saveTimer += dt;
+    if (this.saveTimer > 8) { this.saveTimer = 0; this.save(); }
+
+    // ---- HUD ----
+    this.ui.updateHUD(this);
+  }
+
+  hurtPlayer(dmg, e) {
+    const p = this.player;
+    this.state.hp -= dmg;
+    p.hitFlash = 0.18;
+    this.sfx.hurt();
+    this.addText(p.x, p.z - 2.2, '-' + Math.round(dmg), '#ff6a5a');
+    // knock back
+    const dx = p.x - e.x, dz = p.z - e.z, d = Math.hypot(dx, dz) || 1;
+    const r = collideCircle(this.world, p.x + (dx / d) * 0.55, p.z + (dz / d) * 0.55, PLAYER_R);
+    p.x = r.x; p.z = r.z;
+    for (let i = 0; i < 5; i++) {
+      const a = Math.random() * 6.283;
+      this.parts.push({ kind: 'blood', x: p.x, z: p.z - 1.0, vx: Math.cos(a) * 2, vz: Math.sin(a), life: 0.35, max: 0.35, size: 0.08, over: false });
+    }
+    if (this.state.hp <= 0) {
+      this.state.hp = 0;
+      this.save();
+      this.ui.showDeath(this);
+    }
+  }
+
+  respawn() {
+    const st = this.state;
+    st.hp = MAX_HP;
+    this.player.x = 0; this.player.z = 7.5;
+    this.player.hitFlash = 0;
+    st.pos.x = 0; st.pos.z = 7.5;
+    this.enemies.forEach((e) => { e.aggro = false; });
+    this.renderer.updateCamera(this.player.x, this.player.z, 1, true);
+    this.save();
+  }
+}
+
+function infoLabel(c) {
+  const i = CONTAINER_INFO[c.type];
+  return i ? i.label : 'جعبه';
 }
